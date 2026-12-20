@@ -1,47 +1,74 @@
-package com.banking.auth.security;
+package com.banking.auth.service;
 
-import io.jsonwebtoken.Jwts;
-import io.jsonwebtoken.io.Decoders;
-import io.jsonwebtoken.security.Keys;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.security.authentication.BadCredentialsException;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
+import com.banking.auth.dto.AuthResponse;
+import com.banking.auth.dto.LoginRequest;
+import com.banking.auth.dto.RegisterRequest;
+import com.banking.auth.entity.Role;
 import com.banking.auth.entity.UserCredential;
-
-import javax.crypto.SecretKey;
-import java.util.Date;
+import com.banking.auth.repository.UserCredentialRepository;
+import com.banking.auth.security.JwtService;
 
 @Service
-public class JwtService {
+public class AuthService {
 
-    private final SecretKey signingKey;
-    private final long expirationMs;
+    private final UserCredentialRepository repository;
+    private final PasswordEncoder passwordEncoder;
+    private final JwtService jwtService;
 
-    public JwtService(
-            @Value("${jwt.secret}") String base64Secret,
-            @Value("${jwt.expiration-ms:3600000}") long expirationMs) {
-        this.signingKey = Keys.hmacShaKeyFor(Decoders.BASE64.decode(base64Secret));
-        this.expirationMs = expirationMs;
+    public AuthService(
+            UserCredentialRepository repository,
+            PasswordEncoder passwordEncoder,
+            JwtService jwtService) {
+        this.repository = repository;
+        this.passwordEncoder = passwordEncoder;
+        this.jwtService = jwtService;
     }
 
-    public String generateToken(UserCredential user) {
-        Date now = new Date();
-        Date expiry = new Date(now.getTime() + expirationMs);
-
-        var builder = Jwts.builder()
-                .subject(user.getEmail())
-                .claim("role", user.getRole().name())
-                .issuedAt(now)
-                .expiration(expiry);
-
-        if (user.getCustomerId() != null && !user.getCustomerId().isBlank()) {
-            builder.claim("customerId", user.getCustomerId());
+    @Transactional
+    public AuthResponse register(RegisterRequest request) {
+        String normalizedEmail = request.email().trim().toLowerCase();
+        if (repository.existsByEmail(normalizedEmail)) {
+            throw new IllegalStateException("An account with this email already exists");
         }
 
-        return builder.signWith(signingKey).compact();
+        UserCredential user = new UserCredential(
+                normalizedEmail,
+                passwordEncoder.encode(request.password()),
+                Role.CUSTOMER,
+                request.customerId()
+        );
+        UserCredential saved = repository.save(user);
+
+        return new AuthResponse(
+                jwtService.generateToken(saved),
+                "Bearer",
+                jwtService.getExpirationSeconds(),
+                saved.getEmail(),
+                saved.getRole().name()
+        );
     }
 
-    public long getExpirationSeconds() {
-        return expirationMs / 1000;
+    @Transactional(readOnly = true)
+    public AuthResponse login(LoginRequest request) {
+        String normalizedEmail = request.email().trim().toLowerCase();
+        UserCredential user = repository.findByEmail(normalizedEmail)
+                .orElseThrow(() -> new BadCredentialsException("Invalid email or password"));
+
+        if (!passwordEncoder.matches(request.password(), user.getPasswordHash())) {
+            throw new BadCredentialsException("Invalid email or password");
+        }
+
+        return new AuthResponse(
+                jwtService.generateToken(user),
+                "Bearer",
+                jwtService.getExpirationSeconds(),
+                user.getEmail(),
+                user.getRole().name()
+        );
     }
 }
