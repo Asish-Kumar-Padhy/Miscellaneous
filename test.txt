@@ -1,32 +1,47 @@
-package com.banking.auth.exception;
+package com.banking.auth.security;
 
-import org.springframework.http.HttpStatus;
-import org.springframework.http.ProblemDetail;
-import org.springframework.security.authentication.BadCredentialsException;
-import org.springframework.web.bind.MethodArgumentNotValidException;
-import org.springframework.web.bind.annotation.ExceptionHandler;
-import org.springframework.web.bind.annotation.RestControllerAdvice;
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.io.Decoders;
+import io.jsonwebtoken.security.Keys;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
 
-import java.util.stream.Collectors;
+import com.banking.auth.entity.UserCredential;
 
-@RestControllerAdvice
-public class AuthAdvice {
+import javax.crypto.SecretKey;
+import java.util.Date;
 
-    @ExceptionHandler(IllegalStateException.class)
-    public ProblemDetail handleConflict(IllegalStateException ex) {
-        return ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, ex.getMessage());
+@Service
+public class JwtService {
+
+    private final SecretKey signingKey;
+    private final long expirationMs;
+
+    public JwtService(
+            @Value("${jwt.secret}") String base64Secret,
+            @Value("${jwt.expiration-ms:3600000}") long expirationMs) {
+        this.signingKey = Keys.hmacShaKeyFor(Decoders.BASE64.decode(base64Secret));
+        this.expirationMs = expirationMs;
     }
 
-    @ExceptionHandler(BadCredentialsException.class)
-    public ProblemDetail handleUnauthorized(BadCredentialsException ex) {
-        return ProblemDetail.forStatusAndDetail(HttpStatus.UNAUTHORIZED, ex.getMessage());
+    public String generateToken(UserCredential user) {
+        Date now = new Date();
+        Date expiry = new Date(now.getTime() + expirationMs);
+
+        var builder = Jwts.builder()
+                .subject(user.getEmail())
+                .claim("role", user.getRole().name())
+                .issuedAt(now)
+                .expiration(expiry);
+
+        if (user.getCustomerId() != null && !user.getCustomerId().isBlank()) {
+            builder.claim("customerId", user.getCustomerId());
+        }
+
+        return builder.signWith(signingKey).compact();
     }
 
-    @ExceptionHandler(MethodArgumentNotValidException.class)
-    public ProblemDetail handleValidation(MethodArgumentNotValidException ex) {
-        String errors = ex.getBindingResult().getFieldErrors().stream()
-                .map(err -> err.getField() + ": " + err.getDefaultMessage())
-                .collect(Collectors.joining(", "));
-        return ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, errors);
+    public long getExpirationSeconds() {
+        return expirationMs / 1000;
     }
 }
