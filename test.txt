@@ -1,74 +1,151 @@
-package com.banking.auth.service;
+package com.banking.gateway.filter;
 
-import org.springframework.security.authentication.BadCredentialsException;
-import org.springframework.security.crypto.password.PasswordEncoder;
-import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.JwtException;
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.io.Decoders;
+import io.jsonwebtoken.security.Keys;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletRequestWrapper;
+import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Component;
+import org.springframework.web.filter.OncePerRequestFilter;
 
-import com.banking.auth.dto.AuthResponse;
-import com.banking.auth.dto.LoginRequest;
-import com.banking.auth.dto.RegisterRequest;
-import com.banking.auth.entity.Role;
-import com.banking.auth.entity.UserCredential;
-import com.banking.auth.repository.UserCredentialRepository;
-import com.banking.auth.security.JwtService;
+import javax.crypto.SecretKey;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
 
-@Service
-public class AuthService {
+@Component
+public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
-    private final UserCredentialRepository repository;
-    private final PasswordEncoder passwordEncoder;
-    private final JwtService jwtService;
+    private static final String HEADER_USER = "X-Auth-User";
+    private static final String HEADER_ROLE = "X-Auth-Role";
+    private static final String HEADER_CUSTOMER_ID = "X-Customer-Id";
 
-    public AuthService(
-            UserCredentialRepository repository,
-            PasswordEncoder passwordEncoder,
-            JwtService jwtService) {
-        this.repository = repository;
-        this.passwordEncoder = passwordEncoder;
-        this.jwtService = jwtService;
+    private final SecretKey signingKey;
+
+    public JwtAuthenticationFilter(@Value("${jwt.secret}") String base64Secret) {
+        this.signingKey = Keys.hmacShaKeyFor(Decoders.BASE64.decode(base64Secret));
     }
 
-    @Transactional
-    public AuthResponse register(RegisterRequest request) {
-        String normalizedEmail = request.email().trim().toLowerCase();
-        if (repository.existsByEmail(normalizedEmail)) {
-            throw new IllegalStateException("An account with this email already exists");
-        }
-
-        UserCredential user = new UserCredential(
-                normalizedEmail,
-                passwordEncoder.encode(request.password()),
-                Role.CUSTOMER,
-                request.customerId()
-        );
-        UserCredential saved = repository.save(user);
-
-        return new AuthResponse(
-                jwtService.generateToken(saved),
-                "Bearer",
-                jwtService.getExpirationSeconds(),
-                saved.getEmail(),
-                saved.getRole().name()
-        );
+    @Override
+    protected boolean shouldNotFilter(HttpServletRequest request) {
+        String path = request.getRequestURI();
+        return path.startsWith("/api/v1/auth/") || path.equals("/actuator/health");
     }
 
-    @Transactional(readOnly = true)
-    public AuthResponse login(LoginRequest request) {
-        String normalizedEmail = request.email().trim().toLowerCase();
-        UserCredential user = repository.findByEmail(normalizedEmail)
-                .orElseThrow(() -> new BadCredentialsException("Invalid email or password"));
+    @Override
+    protected void doFilterInternal(
+            HttpServletRequest request,
+            HttpServletResponse response,
+            FilterChain filterChain) throws ServletException, IOException {
 
-        if (!passwordEncoder.matches(request.password(), user.getPasswordHash())) {
-            throw new BadCredentialsException("Invalid email or password");
+        String authHeader = request.getHeader(HttpHeaders.AUTHORIZATION);
+        if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+            writeUnauthorized(response, request.getRequestURI(), "Missing or invalid Authorization header");
+            return;
         }
 
-        return new AuthResponse(
-                jwtService.generateToken(user),
-                "Bearer",
-                jwtService.getExpirationSeconds(),
-                user.getEmail(),
-                user.getRole().name()
-        );
+        String token = authHeader.substring(7).trim();
+        try {
+            Claims claims = Jwts.parser()
+                    .verifyWith(signingKey)
+                    .build()
+                    .parseSignedClaims(token)
+                    .getPayload();
+
+            Map<String, String> trustedHeaders = new LinkedHashMap<>();
+            if (claims.getSubject() != null) {
+                trustedHeaders.put(HEADER_USER, claims.getSubject());
+            }
+            String role = claims.get("role", String.class);
+            if (role != null) {
+                trustedHeaders.put(HEADER_ROLE, role);
+            }
+            String customerId = claims.get("customerId", String.class);
+            if (customerId != null) {
+                trustedHeaders.put(HEADER_CUSTOMER_ID, customerId);
+            }
+
+            filterChain.doFilter(new TrustedIdentityRequestWrapper(request, trustedHeaders), response);
+        } catch (JwtException | IllegalArgumentException ex) {
+            writeUnauthorized(response, request.getRequestURI(), "Invalid or expired JWT token");
+        }
+    }
+
+    private void writeUnauthorized(HttpServletResponse response, String path, String detail) throws IOException {
+        response.setStatus(HttpStatus.UNAUTHORIZED.value());
+        response.setContentType("application/problem+json");
+        response.setCharacterEncoding(StandardCharsets.UTF_8.name());
+        String safeDetail = detail.replace("\"", "\\\"");
+        String safePath = path.replace("\"", "\\\"");
+        String body = """
+                {"type":"about:blank","title":"Unauthorized","status":401,"detail":"%s","instance":"%s"}
+                """.formatted(safeDetail, safePath).trim();
+        response.getWriter().write(body);
+    }
+
+    private static class TrustedIdentityRequestWrapper extends HttpServletRequestWrapper {
+
+        private final Map<String, String> trustedHeaders;
+
+        TrustedIdentityRequestWrapper(HttpServletRequest request, Map<String, String> trustedHeaders) {
+            super(request);
+            this.trustedHeaders = trustedHeaders;
+        }
+
+        private boolean isManagedHeader(String name) {
+            return HEADER_USER.equalsIgnoreCase(name)
+                    || HEADER_ROLE.equalsIgnoreCase(name)
+                    || HEADER_CUSTOMER_ID.equalsIgnoreCase(name);
+        }
+
+        private String findTrustedValue(String name) {
+            for (Map.Entry<String, String> entry : trustedHeaders.entrySet()) {
+                if (entry.getKey().equalsIgnoreCase(name)) {
+                    return entry.getValue();
+                }
+            }
+            return null;
+        }
+
+        @Override
+        public String getHeader(String name) {
+            if (isManagedHeader(name)) {
+                return findTrustedValue(name);
+            }
+            return super.getHeader(name);
+        }
+
+        @Override
+        public Enumeration<String> getHeaders(String name) {
+            if (isManagedHeader(name)) {
+                String value = findTrustedValue(name);
+                return value == null
+                        ? Collections.emptyEnumeration()
+                        : Collections.enumeration(List.of(value));
+            }
+            return super.getHeaders(name);
+        }
+
+        @Override
+        public Enumeration<String> getHeaderNames() {
+            Set<String> names = new LinkedHashSet<>();
+            Enumeration<String> original = super.getHeaderNames();
+            while (original.hasMoreElements()) {
+                String name = original.nextElement();
+                if (!isManagedHeader(name)) {
+                    names.add(name);
+                }
+            }
+            names.addAll(trustedHeaders.keySet());
+            return Collections.enumeration(names);
+        }
     }
 }
