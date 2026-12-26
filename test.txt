@@ -1,1 +1,131 @@
-jwt.secret=Y2Fwc3RvbmUtYmFua2luZy1zdXBlci1zZWNyZXQta2V5LTIwMjY=
+package com.banking.customer.security;
+
+import com.banking.customer.exception.ForbiddenOperationException;
+
+import java.util.UUID;
+
+public record CallerIdentity(
+        String email,
+        String role,
+        UUID customerId
+) {
+    public boolean isAdmin() {
+        return "ADMIN".equalsIgnoreCase(role);
+    }
+
+    public void requireAdmin() {
+        if (!isAdmin()) {
+            throw new ForbiddenOperationException("Administrator privileges are required for this operation");
+        }
+    }
+
+    public void requireOwnershipOrAdmin(UUID targetCustomerId) {
+        if (isAdmin()) {
+            return;
+        }
+        if (customerId == null || !customerId.equals(targetCustomerId)) {
+            throw new ForbiddenOperationException("You are not authorized to access or modify this customer record");
+        }
+    }
+}
+
+package com.banking.customer.security;
+
+import com.banking.customer.exception.UnauthorizedAccessException;
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.stereotype.Component;
+
+import java.util.UUID;
+
+@Component
+public class IdentityExtractor {
+
+    private static final String HEADER_USER = "X-Auth-User";
+    private static final String HEADER_ROLE = "X-Auth-Role";
+    private static final String HEADER_CUSTOMER_ID = "X-Customer-Id";
+
+    public CallerIdentity extract(HttpServletRequest request) {
+        String email = request.getHeader(HEADER_USER);
+        String role = request.getHeader(HEADER_ROLE);
+        String rawCustomerId = request.getHeader(HEADER_CUSTOMER_ID);
+
+        if (email == null || email.isBlank() || role == null || role.isBlank()) {
+            throw new UnauthorizedAccessException("Missing trusted gateway identity headers");
+        }
+
+        UUID customerId = null;
+        if (rawCustomerId != null && !rawCustomerId.isBlank()) {
+            try {
+                customerId = UUID.fromString(rawCustomerId.trim());
+            } catch (IllegalArgumentException ex) {
+                throw new UnauthorizedAccessException("Invalid customer ID format in gateway identity header");
+            }
+        }
+
+        return new CallerIdentity(email.trim(), role.trim(), customerId);
+    }
+}
+
+    @GetMapping
+    public ResponseEntity<List<CustomerResponse>> getAllCustomers(HttpServletRequest request) {
+        CallerIdentity caller = identityExtractor.extract(request);
+        caller.requireAdmin();
+        return ResponseEntity.ok(customerService.getAllCustomers());
+    }
+
+    @GetMapping("/me")
+    public ResponseEntity<CustomerResponse> getMyProfile(HttpServletRequest request) {
+        CallerIdentity caller = identityExtractor.extract(request);
+        if (caller.customerId() == null) {
+            throw new ForbiddenOperationException("No customer profile is linked to this account");
+        }
+        return ResponseEntity.ok(customerService.findCustomer(caller.customerId()));
+    }
+
+    @GetMapping("/{id}")
+    public ResponseEntity<CustomerResponse> getCustomerById(
+            @PathVariable UUID id,
+            HttpServletRequest request) {
+        CallerIdentity caller = identityExtractor.extract(request);
+        caller.requireOwnershipOrAdmin(id);
+        return ResponseEntity.ok(customerService.findCustomer(id));
+    }
+
+    @PostMapping
+    public ResponseEntity<CustomerResponse> createCustomer(
+            @Valid @RequestBody CustomerRequest body,
+            HttpServletRequest request) {
+        CallerIdentity caller = identityExtractor.extract(request);
+        if (!caller.isAdmin()) {
+            if (caller.customerId() != null) {
+                throw new ForbiddenOperationException("A customer profile is already linked to this account");
+            }
+            if (!body.getEmail().trim().equalsIgnoreCase(caller.email())) {
+                throw new ForbiddenOperationException("Customer profile email must match your authenticated email");
+            }
+        }
+        return ResponseEntity.status(HttpStatus.CREATED).body(customerService.addCustomer(body));
+    }
+
+    @PutMapping("/{id}")
+    public ResponseEntity<CustomerResponse> updateCustomer(
+            @PathVariable UUID id,
+            @Valid @RequestBody UpdateCustomerRequest body,
+            HttpServletRequest request) {
+        CallerIdentity caller = identityExtractor.extract(request);
+        caller.requireOwnershipOrAdmin(id);
+        if (!caller.isAdmin() && !body.email().trim().equalsIgnoreCase(caller.email())) {
+            throw new ForbiddenOperationException("Customers cannot change their registered email address");
+        }
+        return ResponseEntity.ok(customerService.updateCustomer(id, body));
+    }
+
+    @DeleteMapping("/{id}")
+    public ResponseEntity<Void> deleteCustomer(
+            @PathVariable UUID id,
+            HttpServletRequest request) {
+        CallerIdentity caller = identityExtractor.extract(request);
+        caller.requireAdmin();
+        customerService.deleteCustomer(id);
+        return ResponseEntity.noContent().build();
+    }
