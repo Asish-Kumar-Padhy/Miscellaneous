@@ -1,60 +1,61 @@
-package with:
-$env:MAVEN_OPTS="-Xmx128m"; mvn -f transaction-service\pom.xml clean package -DskipTests
+# Centralized Swagger UI on api-gateway (no path rewriting needed)
+springdoc.api-docs.enabled=true
+springdoc.swagger-ui.enabled=true
+springdoc.swagger-ui.configUrl=/v3/api-docs/swagger-config
+springdoc.swagger-ui.disable-swagger-default-url=true
+springdoc.swagger-ui.persistAuthorization=true
+springdoc.swagger-ui.urlsPrimaryName=Auth Service
 
-save this as start-stack.ps1:
-param(
-    [string[]]$Services = @("eureka-server", "api-gateway", "auth-service", "customer-service", "account-service", "transaction-service")
-)
+springdoc.swagger-ui.urls[0].name=Auth Service
+springdoc.swagger-ui.urls[0].url=/v3/api-docs/auth-service
 
-$commonFlags = "-Xms32m -XX:ReservedCodeCacheSize=32m -XX:CompressedClassSpaceSize=48m -XX:MaxDirectMemorySize=24m -Xss256k -XX:+UseSerialGC -XX:TieredStopAtLevel=1"
-$infraServices = @("config-server", "eureka-server", "api-gateway")
+springdoc.swagger-ui.urls[1].name=Customer Service
+springdoc.swagger-ui.urls[1].url=/v3/api-docs/customer-service
 
-function Start-ServiceJar($svcName) {
-    $jar = Get-ChildItem "$PSScriptRoot\$svcName\target\*.jar" -ErrorAction SilentlyContinue |
-           Where-Object { $_.Name -notlike "*.original" } |
-           Select-Object -First 1
-    if (-not $jar) {
-        Write-Warning "JAR missing for $svcName. Run mvn package -DskipTests first."
-        return $null
-    }
-    $memFlags = if ($infraServices -contains $svcName) {
-		"-Xmx96m -XX:MaxMetaspaceSize=112m"
-	} elseif ($svcName -eq "auth-service") {
-		"-Xmx128m -XX:MaxMetaspaceSize=160m"
-	} else {
-		"-Xmx128m -XX:MaxMetaspaceSize=144m"
-	}
-    return Start-Process -FilePath "java" -ArgumentList "$commonFlags $memFlags -jar `"$($jar.FullName)`"" -WindowStyle Minimized -PassThru
-}
+springdoc.swagger-ui.urls[2].name=Account Service
+springdoc.swagger-ui.urls[2].url=/v3/api-docs/account-service
 
-Write-Host "1. Starting temporary config-server..."
-$cfgProc = Start-ServiceJar "config-server"
-Start-Sleep -Seconds 6
+springdoc.swagger-ui.urls[3].name=Transaction Service
+springdoc.swagger-ui.urls[3].url=/v3/api-docs/transaction-service
 
-Write-Host "2. Starting requested services: $($Services -join ', ')..."
-foreach ($svc in $Services) {
-    Start-ServiceJar $svc | Out-Null
-    if ($svc -eq "eureka-server") { Start-Sleep -Seconds 5 }
-}
+# OpenAPI JSON proxy routes (matched verbatim to each service's api-docs.path)
+spring.cloud.gateway.server.webmvc.routes[4].id=auth-service-docs
+spring.cloud.gateway.server.webmvc.routes[4].uri=lb://AUTH-SERVICE
+spring.cloud.gateway.server.webmvc.routes[4].predicates[0]=Path=/v3/api-docs/auth-service
 
-Write-Host "3. Waiting 10s for Config import and Eureka registration..."
-Start-Sleep -Seconds 10
+spring.cloud.gateway.server.webmvc.routes[5].id=customer-service-docs
+spring.cloud.gateway.server.webmvc.routes[5].uri=lb://CUSTOMER-SERVICE
+spring.cloud.gateway.server.webmvc.routes[5].predicates[0]=Path=/v3/api-docs/customer-service
 
-if ($cfgProc -and -not $cfgProc.HasExited) {
-    Stop-Process -Id $cfgProc.Id -Force
-    Write-Host "4. Stopped config-server to reclaim RAM."
-}
+spring.cloud.gateway.server.webmvc.routes[6].id=account-service-docs
+spring.cloud.gateway.server.webmvc.routes[6].uri=lb://ACCOUNT-SERVICE
+spring.cloud.gateway.server.webmvc.routes[6].predicates[0]=Path=/v3/api-docs/account-service
 
-Write-Host "`nActive Microservice Memory Footprint:"
-Get-CimInstance Win32_Process -Filter "name = 'java.exe'" |
-    Select-Object ProcessId,
-                  @{N='RAM_MB';E={[math]::Round($_.WorkingSetSize/1MB,1)}},
-                  @{N='Service';E={ if ($_.CommandLine -match '([a-z-]+)-0\.0\.1-SNAPSHOT\.jar') { $matches[1] } else { 'other' } }} |
-    Format-Table -AutoSize
+spring.cloud.gateway.server.webmvc.routes[7].id=transaction-service-docs
+spring.cloud.gateway.server.webmvc.routes[7].uri=lb://TRANSACTION-SERVICE
+spring.cloud.gateway.server.webmvc.routes[7].predicates[0]=Path=/v3/api-docs/transaction-service
 
 
-Save this as stop-stack.ps1:
-Stop-Process -Name "java" -Force -ErrorAction SilentlyContinue
-Write-Host "All microservice JVMs stopped."
-Get-CimInstance Win32_OperatingSystem |
-    Select-Object @{N='Free_RAM_GB';E={[math]::Round($_.FreePhysicalMemory/1MB,2)}}
+C:\banking-config-repo\auth-service.properties:
+
+Properties
+springdoc.api-docs.path=/v3/api-docs/auth-service
+springdoc.swagger-ui.enabled=false
+
+C:\banking-config-repo\customer-service.properties:
+
+Properties
+springdoc.api-docs.path=/v3/api-docs/customer-service
+springdoc.swagger-ui.enabled=false
+
+C:\banking-config-repo\account-service.properties:
+
+Properties
+springdoc.api-docs.path=/v3/api-docs/account-service
+springdoc.swagger-ui.enabled=false
+
+C:\banking-config-repo\transaction-service.properties:
+
+Properties
+springdoc.api-docs.path=/v3/api-docs/transaction-service
+springdoc.swagger-ui.enabled=false
